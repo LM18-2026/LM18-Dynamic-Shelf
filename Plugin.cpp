@@ -20,7 +20,7 @@ class Plugin final: public AudioProcessor {
 public:
  AudioProcessorValueTreeState p;
  std::atomic<float> live{500},position{1},level{-100},outL{-100},outR{-100},wet{1},rate{48000};
- AudioBuffer<float> delay; int writePos=0, latency=0; double sr=48000; int age=1000000000; bool armed=true; float mix=1; double smoothF=500; State shelf[2],det[2]; SmoothedValue<float> output;
+ AudioBuffer<float> delay; int writePos=0, latency=0; double sr=48000; int age=1000000000; bool armed=true; int quietSamples=0; float mix=1; double smoothF=500; State shelf[2],det[2]; SmoothedValue<float> output;
  static AudioProcessorValueTreeState::ParameterLayout layout(){
  AudioProcessorValueTreeState::ParameterLayout l;
  auto f=[&](const char* id,const char* name,float lo,float hi,float step,float def,float skew=1){l.add(std::make_unique<AudioParameterFloat>(ParameterID{id,1},name,NormalisableRange<float>(lo,hi,step,skew),def));};
@@ -30,7 +30,7 @@ public:
  Plugin():AudioProcessor(BusesProperties().withInput("Input",AudioChannelSet::stereo(),true).withOutput("Output",AudioChannelSet::stereo(),true).withInput("Sidechain",AudioChannelSet::stereo(),false)),p(*this,nullptr,"STATE",layout()){}
  float v(const char* id) const{return p.getRawParameterValue(id)->load();}
  bool isBusesLayoutSupported(const BusesLayout& l) const override {auto m=l.getMainInputChannelSet();auto sc=l.getChannelSet(true,1);return (m==AudioChannelSet::mono()||m==AudioChannelSet::stereo())&&m==l.getMainOutputChannelSet()&&(sc.isDisabled()||sc==AudioChannelSet::mono()||sc==AudioChannelSet::stereo());}
- void prepareToPlay(double s,int) override {sr=s;rate=(float)s;latency=roundToInt(sr*.010);delay.setSize(2,latency+1);delay.clear();writePos=0;setLatencySamples(latency);age=1000000000;armed=true;mix=1;smoothF=v("end");for(auto& x:shelf)x={};for(auto& x:det)x={};output.reset(sr,.005);output.setCurrentAndTargetValue(Decibels::decibelsToGain(v("output")));}
+ void prepareToPlay(double s,int) override {sr=s;rate=(float)s;latency=roundToInt(sr*.010);delay.setSize(2,latency+1);delay.clear();writePos=0;setLatencySamples(latency);age=1000000000;armed=true;quietSamples=0;mix=1;smoothF=v("end");for(auto& x:shelf)x={};for(auto& x:det)x={};output.reset(sr,.005);output.setCurrentAndTargetValue(Decibels::decibelsToGain(v("output")));}
  void releaseResources() override {}
  void processBlock(AudioBuffer<float>& b,MidiBuffer& midi) override {
  ScopedNoDenormals nd; auto main=getBusBuffer(b,true,0);auto sc=getBusBuffer(b,true,1);auto out=getBusBuffer(b,false,0);
@@ -38,14 +38,14 @@ public:
  auto bp=Coeff::make(sr,v("freq"),0,v("q"),true);float peak=0,pk[2]={};auto it=midi.cbegin();int h=roundToInt(sr*v("hold")*.001),d=jmax(1,roundToInt(sr*v("decay")*.001));int ahead=jlimit(0,latency,roundToInt(sr*v("lookahead")*.001));int pre=latency-ahead;float start=v("start"),end=v("end"),g=v("gain"),th=Decibels::decibelsToGain(v("threshold"));bool log=v("log")>0,filter=v("filter")>0,mt=v("midi")>0,bypass=v("bypass")>0;output.setTargetValue(Decibels::decibelsToGain(v("output")));
  for(int i=0;i<b.getNumSamples();++i){
  float a=0;for(int c=0;c<input.getNumChannels();++c){float x=input.getSample(c,i);float y=det[c].run(x,bp);a=jmax(a,std::abs(filter?y:x));}peak=jmax(peak,a);
- bool trig=armed&&a>=th;if(trig)armed=false;if(a<th*.7079458f)armed=true;
+ bool trig=armed&&a>=th;if(trig){armed=false;quietSamples=0;} if(a<th*.7079458f){if(quietSamples<roundToInt(sr*.020))++quietSamples;if(quietSamples>=roundToInt(sr*.020))armed=true;}else quietSamples=0;
  while(it!=midi.cend()&&(*it).samplePosition<=i){if(mt&&(*it).getMessage().isNoteOn())trig=true;++it;}
- if(trig)age=0;bool pending=age<pre;bool hold=!pending&&age<latency+h;float t=jlimit(0.f,1.f,(float)(age-latency-h)/d);double f=hold?20000:(log?start*std::pow(end/start,t):start+(end-start)*t);
+ if(trig)age=0;bool pending=age<pre;bool hold=!pending&&age<pre+h;float t=jlimit(0.f,1.f,(float)(age-pre-h)/d);double f=pending?end:hold?20000:(log?start*std::pow(end/start,t):start+(end-start)*t);
  // Short coefficient smoothing and wet crossfade suppress switching clicks.
- double alpha=1-std::exp(-1/(sr*.00015));smoothF+=alpha*(f-smoothF);if(hold)mix=0.f;else mix+=(float)alpha*(1.f-mix);
+ double alpha=1-std::exp(-1/(sr*.00015));smoothF+=alpha*(f-smoothF);if(hold)mix=0.f;else if(!pending)mix=1.f;
  auto c=Coeff::make(sr,smoothF,g,.70710678);float og=output.getNextValue();
  for(int ch=0;ch<out.getNumChannels();++ch){delay.setSample(ch,writePos,main.getSample(ch,i));float x=delay.getSample(ch,(writePos+1)%(latency+1)),y=shelf[ch].run(x,c);float z=bypass?x:(x+mix*(y-x))*og;out.setSample(ch,i,z);pk[ch]=jmax(pk[ch],std::abs(z));}
- writePos=(writePos+1)%(latency+1);if(age<latency+h+d+1)++age;live=(float)smoothF;position=hold?-jlimit(0.f,1.f,(float)(latency+h-age)/jmax(1,h)):t;wet=mix;
+ writePos=(writePos+1)%(latency+1);if(age<latency+h+d+1)++age;live=(float)smoothF;position=pending?1.f:hold?-jlimit(0.f,1.f,(float)(pre+h-age)/jmax(1,h)):t;wet=mix;
  }level=Decibels::gainToDecibels(peak);outL=Decibels::gainToDecibels(pk[0]);outR=Decibels::gainToDecibels(pk[1]);midi.clear();}
  const String getName() const override{return "LM18 - Dynamic Shelf";} bool acceptsMidi() const override{return true;} bool producesMidi() const override{return false;} bool isMidiEffect() const override{return false;} double getTailLengthSeconds() const override{return 0;} int getNumPrograms() override{return 1;} int getCurrentProgram() override{return 0;} void setCurrentProgram(int) override{} const String getProgramName(int) override{return {};} void changeProgramName(int,const String&) override{}
  bool hasEditor() const override{return true;} AudioProcessorEditor* createEditor() override;
@@ -64,7 +64,7 @@ public:
  void resized() override {int xs[]={25,10,110,260,420,580,740,900,930,930};int ys[]={100,330,330,505,505,505,505,505,130,365};for(int i=0;i<10;++i){labels[i]->setBounds(xs[i],ys[i],i==0?180:100,22);sliders[i]->setBounds(xs[i],ys[i]+22,i==0?180:100,105);}buttons[0]->setBounds(15,65,100,25);buttons[1]->setBounds(115,65,90,25);buttons[2]->setBounds(20,295,150,25);buttons[3]->setBounds(800,425,100,25);buttons[4]->setBounds(940,320,120,25);}
  void timerCallback() override{repaint();}
  void paint(Graphics& g) override{
- g.fillAll(Colour(0xff17191c));g.setColour(Colours::white);g.setFont(25);g.drawText("LM18 | Dynamic Shelf  V0.2",20,10,700,40,Justification::centredLeft);
+ g.fillAll(Colour(0xff17191c));g.setColour(Colours::white);g.setFont(25);g.drawText("LM18 | Dynamic Shelf  V0.3",20,10,700,40,Justification::centredLeft);
  auto panel=[&](Rectangle<float> r){g.setColour(Colour(0xff101214));g.fillRoundedRectangle(r,8);g.setColour(Colour(0xff44484b));g.drawRoundedRectangle(r,8,1);};
  Rectangle<float> r(230,65,680,265),e(230,345,680,140),sc(15,445,195,170);panel(r);panel(e);panel(sc);
  auto graph=[&](Rectangle<float> a,Coeff c,Colour col,bool band){Path path;for(int i=0;i<=300;++i){double f=20*std::pow(1000.,i/300.);double db=c.db(p.rate.load(),f);float y=band?a.getBottom()-jlimit(0.,1.,(db+48)/48)*a.getHeight():a.getCentreY()-jlimit(-24.,24.,db)*a.getHeight()/48;float x=a.getX()+a.getWidth()*i/300;if(i==0)path.startNewSubPath(x,y);else path.lineTo(x,y);}g.setColour(col);g.strokePath(path,PathStrokeType(2));};
