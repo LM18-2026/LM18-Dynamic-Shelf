@@ -12,6 +12,6 @@ jobs:
       - run: cmake --build build --config Release --target DynamicShelf_VST3 --parallel 4
       - uses: actions/upload-artifact@v4
         with:
-          name: LM18-TriggerShelf-V0.9
+          name: LM18-TriggerShelf-V0.10
           path: build/DynamicShelf_artefacts/Release/VST3/
           if-no-files-found: error
