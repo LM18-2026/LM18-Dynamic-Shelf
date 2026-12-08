@@ -20,7 +20,7 @@ class Plugin final: public AudioProcessor {
 public:
  AudioProcessorValueTreeState p;
  std::atomic<float> live{500},position{1},level{-100},outL{-100},outR{-100},wet{1},rate{48000};
- AudioBuffer<float> delay; int writePos=0, latency=0; double sr=48000; int age=1000000000; bool armed=true; int quietSamples=0; float mix=1; double smoothF=500; State shelf[2],det[2]; SmoothedValue<float> output;
+ AudioBuffer<float> delay; int writePos=0, latency=0; double sr=48000; int age=1000000000; bool armed=true; float detectorEnvelope=0; int triggerLamp=0; std::atomic<bool> triggerLit{false}; float mix=1; double smoothF=500; State shelf[2],det[2]; SmoothedValue<float> output;
  static AudioProcessorValueTreeState::ParameterLayout layout(){
  AudioProcessorValueTreeState::ParameterLayout l;
  auto f=[&](const char* id,const char* name,float lo,float hi,float step,float def,float skew=1){l.add(std::make_unique<AudioParameterFloat>(ParameterID{id,1},name,NormalisableRange<float>(lo,hi,step,skew),def));};
@@ -30,23 +30,23 @@ public:
  Plugin():AudioProcessor(BusesProperties().withInput("Input",AudioChannelSet::stereo(),true).withOutput("Output",AudioChannelSet::stereo(),true).withInput("Sidechain",AudioChannelSet::stereo(),false)),p(*this,nullptr,"STATE",layout()){}
  float v(const char* id) const{return p.getRawParameterValue(id)->load();}
  bool isBusesLayoutSupported(const BusesLayout& l) const override {auto m=l.getMainInputChannelSet();auto sc=l.getChannelSet(true,1);return (m==AudioChannelSet::mono()||m==AudioChannelSet::stereo())&&m==l.getMainOutputChannelSet()&&(sc.isDisabled()||sc==AudioChannelSet::mono()||sc==AudioChannelSet::stereo());}
- void prepareToPlay(double s,int) override {sr=s;rate=(float)s;latency=roundToInt(sr*.010);delay.setSize(2,latency+1);delay.clear();writePos=0;setLatencySamples(latency);age=1000000000;armed=true;quietSamples=0;mix=1;smoothF=v("end");for(auto& x:shelf)x={};for(auto& x:det)x={};output.reset(sr,.005);output.setCurrentAndTargetValue(Decibels::decibelsToGain(v("output")));}
+ void prepareToPlay(double s,int) override {sr=s;rate=(float)s;latency=roundToInt(sr*.010);delay.setSize(2,latency+1);delay.clear();writePos=0;setLatencySamples(latency);age=1000000000;armed=true;detectorEnvelope=0;triggerLamp=0;triggerLit=false;mix=1;smoothF=v("end");for(auto& x:shelf)x={};for(auto& x:det)x={};output.reset(sr,.005);output.setCurrentAndTargetValue(Decibels::decibelsToGain(v("output")));}
  void releaseResources() override {}
  void processBlock(AudioBuffer<float>& b,MidiBuffer& midi) override {
  ScopedNoDenormals nd; auto main=getBusBuffer(b,true,0);auto sc=getBusBuffer(b,true,1);auto out=getBusBuffer(b,false,0);
  auto& input=v("external")>0?sc:main;
  auto bp=Coeff::make(sr,v("freq"),0,v("q"),true);float peak=0,pk[2]={};auto it=midi.cbegin();int h=roundToInt(sr*v("hold")*.001),d=jmax(1,roundToInt(sr*v("decay")*.001));int ahead=jlimit(0,latency,roundToInt(sr*v("lookahead")*.001));int pre=latency-ahead;float start=v("start"),end=v("end"),g=v("gain"),th=Decibels::decibelsToGain(v("threshold"));bool log=v("log")>0,filter=v("filter")>0,mt=v("midi")>0,bypass=v("bypass")>0,gate=v("gate")>0;int fade=jmax(1,roundToInt(sr*.001));output.setTargetValue(Decibels::decibelsToGain(v("output")));
- for(int i=0;i<b.getNumSamples();++i){
- float a=0;for(int c=0;c<input.getNumChannels();++c){float x=input.getSample(c,i);float y=det[c].run(x,bp);a=jmax(a,std::abs(filter?y:x));}peak=jmax(peak,a);
- bool trig=armed&&a>=th;if(trig){armed=false;quietSamples=0;} if(a<th*.7079458f){if(quietSamples<roundToInt(sr*.020))++quietSamples;if(quietSamples>=roundToInt(sr*.020))armed=true;}else quietSamples=0;
+ const float attack=(float)std::exp(-1.0/(sr*.0001)),release=(float)std::exp(-1.0/(sr*.005));for(int i=0;i<b.getNumSamples();++i){
+ float a=0;for(int c=0;c<input.getNumChannels();++c){float x=input.getSample(c,i);float y=det[c].run(x,bp);a=jmax(a,std::abs(filter?y:x));}float coeff=a>detectorEnvelope?attack:release;detectorEnvelope=a+coeff*(detectorEnvelope-a);peak=jmax(peak,detectorEnvelope);
+ bool trig=armed&&detectorEnvelope>=th;if(trig)armed=false;else if(detectorEnvelope<th*.7079458f)armed=true;
  while(it!=midi.cend()&&(*it).samplePosition<=i){if(mt&&(*it).getMessage().isNoteOn())trig=true;++it;}
- if(trig)age=0;bool pending=age<pre;bool hold=!pending&&age<pre+h;float t=jlimit(0.f,1.f,(float)(age-pre-h)/d);double f=pending?end:hold?20000:(log?start*std::pow(end/start,t):start+(end-start)*t);
+ if(trig){age=0;triggerLamp=roundToInt(sr*.100);}if(triggerLamp>0)--triggerLamp;bool pending=age<pre;bool hold=!pending&&age<pre+h;float t=jlimit(0.f,1.f,(float)(age-pre-h)/d);double f=pending?end:hold?20000:(log?start*std::pow(end/start,t):start+(end-start)*t);
  // Short coefficient smoothing and wet crossfade suppress switching clicks.
  double alpha=1-std::exp(-1/(sr*.00015));smoothF+=alpha*(f-smoothF);if(hold)mix=0.f;else if(!pending)mix=1.f;
  auto c=Coeff::make(sr,smoothF,g,.70710678);float og=output.getNextValue();int remaining=pre+h+d-age;float gateGain=(!gate)?1.f:(pending||remaining<=0)?0.f:jmin(1.f,(float)remaining/fade);
  for(int ch=0;ch<out.getNumChannels();++ch){delay.setSample(ch,writePos,main.getSample(ch,i));float x=delay.getSample(ch,(writePos+1)%(latency+1)),y=shelf[ch].run(x,c);float z=bypass?x:gateGain==0.f?0.f:(x+mix*(y-x))*og*gateGain;out.setSample(ch,i,z);pk[ch]=jmax(pk[ch],std::abs(z));}
  writePos=(writePos+1)%(latency+1);if(age<latency+h+d+1)++age;live=(float)smoothF;position=pending?1.f:hold?-jlimit(0.f,1.f,(float)(pre+h-age)/jmax(1,h)):t;wet=mix;
- }level=Decibels::gainToDecibels(peak);outL=Decibels::gainToDecibels(pk[0]);outR=Decibels::gainToDecibels(pk[1]);midi.clear();}
+ }triggerLit=triggerLamp>0;level=Decibels::gainToDecibels(peak);outL=Decibels::gainToDecibels(pk[0]);outR=Decibels::gainToDecibels(pk[1]);midi.clear();}
  const String getName() const override{return "LM18 - Dynamic Shelf";} bool acceptsMidi() const override{return true;} bool producesMidi() const override{return false;} bool isMidiEffect() const override{return false;} double getTailLengthSeconds() const override{return 0;} int getNumPrograms() override{return 1;} int getCurrentProgram() override{return 0;} void setCurrentProgram(int) override{} const String getProgramName(int) override{return {};} void changeProgramName(int,const String&) override{}
  bool hasEditor() const override{return true;} AudioProcessorEditor* createEditor() override;
  void getStateInformation(MemoryBlock& b) override{auto xml=p.copyState().createXml();copyXmlToBinary(*xml,b);} void setStateInformation(const void* data,int n) override{if(auto xml=getXmlFromBinary(data,n))if(xml->hasTagName(p.state.getType()))p.replaceState(ValueTree::fromXml(*xml));}
@@ -64,13 +64,13 @@ public:
  void resized() override {int xs[]={25,10,110,260,420,580,740,900,930,930};int ys[]={100,330,330,505,505,505,505,505,130,365};for(int i=0;i<10;++i){labels[i]->setBounds(xs[i],ys[i],i==0?180:100,22);sliders[i]->setBounds(xs[i],ys[i]+22,i==0?180:100,105);}buttons[0]->setBounds(15,65,100,25);buttons[1]->setBounds(115,65,90,25);buttons[2]->setBounds(20,295,150,25);buttons[3]->setBounds(800,425,100,25);buttons[4]->setBounds(940,320,120,25);buttons[5]->setBounds(940,345,120,25);}
  void timerCallback() override{repaint();}
  void paint(Graphics& g) override{
- g.fillAll(Colour(0xff17191c));g.setColour(Colours::white);g.setFont(25);g.drawText("LM18 | Dynamic Shelf  V0.4",20,10,700,40,Justification::centredLeft);
+ g.fillAll(Colour(0xff17191c));g.setColour(Colours::white);g.setFont(25);g.drawText("LM18 | Dynamic Shelf  V0.5",20,10,700,40,Justification::centredLeft);
  auto panel=[&](Rectangle<float> r){g.setColour(Colour(0xff101214));g.fillRoundedRectangle(r,8);g.setColour(Colour(0xff44484b));g.drawRoundedRectangle(r,8,1);};
  Rectangle<float> r(230,65,680,265),e(230,345,680,140),sc(15,445,195,170);panel(r);panel(e);panel(sc);
  auto graph=[&](Rectangle<float> a,Coeff c,Colour col,bool band){Path path;for(int i=0;i<=300;++i){double f=20*std::pow(1000.,i/300.);double db=c.db(p.rate.load(),f);float y=band?a.getBottom()-jlimit(0.,1.,(db+48)/48)*a.getHeight():a.getCentreY()-jlimit(-24.,24.,db)*a.getHeight()/48;float x=a.getX()+a.getWidth()*i/300;if(i==0)path.startNewSubPath(x,y);else path.lineTo(x,y);}g.setColour(col);g.strokePath(path,PathStrokeType(2));};
  g.setColour(Colours::grey);for(int i=0;i<=4;++i){float y=r.getY()+r.getHeight()*i/4;g.drawHorizontalLine((int)y,r.getX(),r.getRight());}double sr=p.rate.load();float gain=p.v("gain");graph(r,Coeff::make(sr,p.v("start"),gain,.7071),Colours::orange,false);graph(r,Coeff::make(sr,p.v("end"),gain,.7071),Colours::grey,false);graph(r,Coeff::make(sr,p.live.load(),gain*p.wet.load(),.7071),green,false);graph(sc,Coeff::make(sr,p.v("freq"),0,p.v("q"),true),green,true);
  Path env;float h=p.v("hold")>0?45:0;float st=p.v("start"),en=p.v("end");auto yy=[&](float f){return e.getBottom()-e.getHeight()*f/20000;};env.startNewSubPath(e.getX(),yy(en));env.lineTo(e.getX(),yy(20000));env.lineTo(e.getX()+h,yy(20000));env.lineTo(e.getX()+h,yy(st));for(int i=0;i<=200;++i){float t=i/200.f;float f=p.v("log")>0?st*std::pow(en/st,t):st+(en-st)*t;env.lineTo(e.getX()+h+(e.getWidth()-h)*t,yy(f));}g.setColour(green);g.strokePath(env,PathStrokeType(2));float pos=p.position.load();float px=e.getX()+(pos<0?h*(1+pos):h+(e.getWidth()-h)*pos);g.setColour(Colours::white);g.drawVerticalLine((int)px,e.getY(),e.getBottom());
- auto meter=[&](int x,int y,int w,int ht,float db){g.setColour(Colour(0xff080909));g.fillRect(x,y,w,ht);int n=roundToInt(ht*jlimit(0.f,1.f,(db+60)/60));g.setColour(green);g.fillRect(x,y+ht-n,w,n);};meter(1050,85,12,220,p.outL.load());meter(1066,85,12,220,p.outR.load());g.setColour(Colours::white);g.setFont(13);g.drawText("Detector "+String(p.level.load(),1)+" dBFS",15,250,195,25,Justification::centred);g.drawText("HIGH SHELF / ENVELOPE",240,620,600,20,Justification::centredLeft);
+ auto meter=[&](int x,int y,int w,int ht,float db){g.setColour(Colour(0xff080909));g.fillRect(x,y,w,ht);int n=roundToInt(ht*jlimit(0.f,1.f,(db+60)/60));g.setColour(green);g.fillRect(x,y+ht-n,w,n);};meter(1050,85,12,220,p.outL.load());meter(1066,85,12,220,p.outR.load());g.setColour(Colours::white);g.setFont(13);g.drawText("Detector "+String(p.level.load(),1)+" dBFS",15,250,195,25,Justification::centred);meter(205,105,12,140,p.level.load());float ty=245-140*jlimit(0.f,1.f,(p.v("threshold")+60)/60);g.setColour(Colours::orange);g.drawHorizontalLine(roundToInt(ty),201,221);g.setColour(p.triggerLit.load()?green:Colours::darkgrey);g.fillEllipse(20.f,280.f,10.f,10.f);g.setColour(Colours::white);g.drawText("TRIGGER",35,275,100,20,Justification::centredLeft);g.drawText("HIGH SHELF / ENVELOPE",240,620,600,20,Justification::centredLeft);
  }
 };
 AudioProcessorEditor* Plugin::createEditor(){return new Editor(*this);}
