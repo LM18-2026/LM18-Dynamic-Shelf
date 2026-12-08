@@ -25,7 +25,7 @@ public:
  AudioProcessorValueTreeState::ParameterLayout l;
  auto f=[&](const char* id,const char* name,float lo,float hi,float step,float def,float skew=1){l.add(std::make_unique<AudioParameterFloat>(ParameterID{id,1},name,NormalisableRange<float>(lo,hi,step,skew),def));};
  f("lookahead","Lookahead ms",0,10,.1f,5);f("threshold","Threshold",-60,0,.1f,-24);f("hold","Hold",0,10,.1f,5);f("start","Start Hz",20,20000,1,8000,.3f);f("end","End Hz",20,20000,1,500,.3f);f("gain","Shelf dB",-24,24,.1f,-18);f("decay","Decay ms",50,3000,1,500,.5f);f("freq","SC Hz",20,20000,1,180,.3f);f("q","SC Q",.1f,20,.01f,4,.5f);f("output","Output dB",-60,18,.1f,0);
- for(auto id:{"log","filter","external","midi","bypass"}) l.add(std::make_unique<AudioParameterBool>(ParameterID{id,1},id,String(id)=="log"||String(id)=="filter"));
+ for(auto id:{"log","filter","external","midi","bypass","gate"}) l.add(std::make_unique<AudioParameterBool>(ParameterID{id,1},id,String(id)=="log"||String(id)=="filter"));
  return l;}
  Plugin():AudioProcessor(BusesProperties().withInput("Input",AudioChannelSet::stereo(),true).withOutput("Output",AudioChannelSet::stereo(),true).withInput("Sidechain",AudioChannelSet::stereo(),false)),p(*this,nullptr,"STATE",layout()){}
  float v(const char* id) const{return p.getRawParameterValue(id)->load();}
@@ -35,7 +35,7 @@ public:
  void processBlock(AudioBuffer<float>& b,MidiBuffer& midi) override {
  ScopedNoDenormals nd; auto main=getBusBuffer(b,true,0);auto sc=getBusBuffer(b,true,1);auto out=getBusBuffer(b,false,0);
  auto& input=v("external")>0?sc:main;
- auto bp=Coeff::make(sr,v("freq"),0,v("q"),true);float peak=0,pk[2]={};auto it=midi.cbegin();int h=roundToInt(sr*v("hold")*.001),d=jmax(1,roundToInt(sr*v("decay")*.001));int ahead=jlimit(0,latency,roundToInt(sr*v("lookahead")*.001));int pre=latency-ahead;float start=v("start"),end=v("end"),g=v("gain"),th=Decibels::decibelsToGain(v("threshold"));bool log=v("log")>0,filter=v("filter")>0,mt=v("midi")>0,bypass=v("bypass")>0;output.setTargetValue(Decibels::decibelsToGain(v("output")));
+ auto bp=Coeff::make(sr,v("freq"),0,v("q"),true);float peak=0,pk[2]={};auto it=midi.cbegin();int h=roundToInt(sr*v("hold")*.001),d=jmax(1,roundToInt(sr*v("decay")*.001));int ahead=jlimit(0,latency,roundToInt(sr*v("lookahead")*.001));int pre=latency-ahead;float start=v("start"),end=v("end"),g=v("gain"),th=Decibels::decibelsToGain(v("threshold"));bool log=v("log")>0,filter=v("filter")>0,mt=v("midi")>0,bypass=v("bypass")>0,gate=v("gate")>0;int fade=jmax(1,roundToInt(sr*.001));output.setTargetValue(Decibels::decibelsToGain(v("output")));
  for(int i=0;i<b.getNumSamples();++i){
  float a=0;for(int c=0;c<input.getNumChannels();++c){float x=input.getSample(c,i);float y=det[c].run(x,bp);a=jmax(a,std::abs(filter?y:x));}peak=jmax(peak,a);
  bool trig=armed&&a>=th;if(trig){armed=false;quietSamples=0;} if(a<th*.7079458f){if(quietSamples<roundToInt(sr*.020))++quietSamples;if(quietSamples>=roundToInt(sr*.020))armed=true;}else quietSamples=0;
@@ -43,8 +43,8 @@ public:
  if(trig)age=0;bool pending=age<pre;bool hold=!pending&&age<pre+h;float t=jlimit(0.f,1.f,(float)(age-pre-h)/d);double f=pending?end:hold?20000:(log?start*std::pow(end/start,t):start+(end-start)*t);
  // Short coefficient smoothing and wet crossfade suppress switching clicks.
  double alpha=1-std::exp(-1/(sr*.00015));smoothF+=alpha*(f-smoothF);if(hold)mix=0.f;else if(!pending)mix=1.f;
- auto c=Coeff::make(sr,smoothF,g,.70710678);float og=output.getNextValue();
- for(int ch=0;ch<out.getNumChannels();++ch){delay.setSample(ch,writePos,main.getSample(ch,i));float x=delay.getSample(ch,(writePos+1)%(latency+1)),y=shelf[ch].run(x,c);float z=bypass?x:(x+mix*(y-x))*og;out.setSample(ch,i,z);pk[ch]=jmax(pk[ch],std::abs(z));}
+ auto c=Coeff::make(sr,smoothF,g,.70710678);float og=output.getNextValue();int remaining=pre+h+d-age;float gateGain=(!gate)?1.f:(pending||remaining<=0)?0.f:jmin(1.f,(float)remaining/fade);
+ for(int ch=0;ch<out.getNumChannels();++ch){delay.setSample(ch,writePos,main.getSample(ch,i));float x=delay.getSample(ch,(writePos+1)%(latency+1)),y=shelf[ch].run(x,c);float z=bypass?x:gateGain==0.f?0.f:(x+mix*(y-x))*og*gateGain;out.setSample(ch,i,z);pk[ch]=jmax(pk[ch],std::abs(z));}
  writePos=(writePos+1)%(latency+1);if(age<latency+h+d+1)++age;live=(float)smoothF;position=pending?1.f:hold?-jlimit(0.f,1.f,(float)(pre+h-age)/jmax(1,h)):t;wet=mix;
  }level=Decibels::gainToDecibels(peak);outL=Decibels::gainToDecibels(pk[0]);outR=Decibels::gainToDecibels(pk[1]);midi.clear();}
  const String getName() const override{return "LM18 - Dynamic Shelf";} bool acceptsMidi() const override{return true;} bool producesMidi() const override{return false;} bool isMidiEffect() const override{return false;} double getTailLengthSeconds() const override{return 0;} int getNumPrograms() override{return 1;} int getCurrentProgram() override{return 0;} void setCurrentProgram(int) override{} const String getProgramName(int) override{return {};} void changeProgramName(int,const String&) override{}
@@ -59,12 +59,12 @@ class Editor final:public AudioProcessorEditor,private Timer {
 public:
  Editor(Plugin& x):AudioProcessorEditor(x),p(x){
  for(auto id:{"threshold","freq","q","gain","start","end","hold","decay","output","lookahead"}){auto* s=sliders.add(new Slider(Slider::RotaryHorizontalVerticalDrag,Slider::TextBoxBelow));s->setColour(Slider::rotarySliderFillColourId,green);s->setTextBoxStyle(Slider::TextBoxBelow,false,95,22);addAndMakeVisible(s);sa.push_back(std::make_unique<AudioProcessorValueTreeState::SliderAttachment>(p.p,id,*s));auto* l=labels.add(new Label({},p.p.getParameter(id)->getName(30)));l->setJustificationType(Justification::centred);addAndMakeVisible(l);}
- for(auto id:{"external","midi","filter","log","bypass"}){auto* b=buttons.add(new ToggleButton(id));addAndMakeVisible(b);ba.push_back(std::make_unique<AudioProcessorValueTreeState::ButtonAttachment>(p.p,id,*b));}
+ for(auto id:{"external","midi","filter","log","bypass","gate"}){auto* b=buttons.add(new ToggleButton(String(id)=="gate"?"GATE":id));addAndMakeVisible(b);ba.push_back(std::make_unique<AudioProcessorValueTreeState::ButtonAttachment>(p.p,id,*b));}
  setSize(1100,650);startTimerHz(60);}
- void resized() override {int xs[]={25,10,110,260,420,580,740,900,930,930};int ys[]={100,330,330,505,505,505,505,505,130,365};for(int i=0;i<10;++i){labels[i]->setBounds(xs[i],ys[i],i==0?180:100,22);sliders[i]->setBounds(xs[i],ys[i]+22,i==0?180:100,105);}buttons[0]->setBounds(15,65,100,25);buttons[1]->setBounds(115,65,90,25);buttons[2]->setBounds(20,295,150,25);buttons[3]->setBounds(800,425,100,25);buttons[4]->setBounds(940,320,120,25);}
+ void resized() override {int xs[]={25,10,110,260,420,580,740,900,930,930};int ys[]={100,330,330,505,505,505,505,505,130,365};for(int i=0;i<10;++i){labels[i]->setBounds(xs[i],ys[i],i==0?180:100,22);sliders[i]->setBounds(xs[i],ys[i]+22,i==0?180:100,105);}buttons[0]->setBounds(15,65,100,25);buttons[1]->setBounds(115,65,90,25);buttons[2]->setBounds(20,295,150,25);buttons[3]->setBounds(800,425,100,25);buttons[4]->setBounds(940,320,120,25);buttons[5]->setBounds(940,345,120,25);}
  void timerCallback() override{repaint();}
  void paint(Graphics& g) override{
- g.fillAll(Colour(0xff17191c));g.setColour(Colours::white);g.setFont(25);g.drawText("LM18 | Dynamic Shelf  V0.3",20,10,700,40,Justification::centredLeft);
+ g.fillAll(Colour(0xff17191c));g.setColour(Colours::white);g.setFont(25);g.drawText("LM18 | Dynamic Shelf  V0.4",20,10,700,40,Justification::centredLeft);
  auto panel=[&](Rectangle<float> r){g.setColour(Colour(0xff101214));g.fillRoundedRectangle(r,8);g.setColour(Colour(0xff44484b));g.drawRoundedRectangle(r,8,1);};
  Rectangle<float> r(230,65,680,265),e(230,345,680,140),sc(15,445,195,170);panel(r);panel(e);panel(sc);
  auto graph=[&](Rectangle<float> a,Coeff c,Colour col,bool band){Path path;for(int i=0;i<=300;++i){double f=20*std::pow(1000.,i/300.);double db=c.db(p.rate.load(),f);float y=band?a.getBottom()-jlimit(0.,1.,(db+48)/48)*a.getHeight():a.getCentreY()-jlimit(-24.,24.,db)*a.getHeight()/48;float x=a.getX()+a.getWidth()*i/300;if(i==0)path.startNewSubPath(x,y);else path.lineTo(x,y);}g.setColour(col);g.strokePath(path,PathStrokeType(2));};
